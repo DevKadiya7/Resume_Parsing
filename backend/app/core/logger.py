@@ -70,6 +70,8 @@ def configure_logging() -> None:
 
     # Keep noisy third-party loggers at a reasonable level.
     logging.getLogger("uvicorn.access").setLevel(logging.WARNING)
+    # httpx logs every request URL at INFO; the LLM layer logs what it needs itself.
+    logging.getLogger("httpx").setLevel(logging.WARNING)
 
     _configured = True
 

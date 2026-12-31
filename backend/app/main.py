@@ -13,7 +13,8 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from app.api.v1 import resume
+from app.api.deps import shutdown_llm_service
+from app.api.v1 import llm, resume
 from app.core.config import get_settings
 from app.core.logger import get_logger
 from app.core.rate_limiter import limiter
@@ -43,6 +44,7 @@ async def lifespan(app: FastAPI):
         settings.APP_VERSION,
     )
     yield
+    await shutdown_llm_service()
     logger.info("%s shutting down", settings.APP_NAME)
 
 
@@ -92,6 +94,7 @@ app.add_middleware(RequestSizeLimitMiddleware, max_body_size=settings.MAX_REQUES
 app.add_middleware(TrustedHostMiddleware, allowed_hosts=settings.allowed_hosts)
 
 app.include_router(resume.router, prefix="/api/v1")
+app.include_router(llm.router, prefix="/api/v1")
 
 
 @app.get("/", response_model=RootResponse, summary="Service info", tags=["Meta"])

@@ -13,7 +13,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import Settings, get_settings
 from app.db.database import get_db
 from app.repositories.parsed_resume_repository import ParsedResumeRepository
+from app.repositories.resume_extraction_repository import ResumeExtractionRepository
 from app.repositories.resume_repository import ResumeRepository
+from app.services.llm.extraction_service import ExtractionService
+from app.services.llm.llm_service import LLMService, build_llm_service
 from app.services.ml_model_service import MLModelService
 from app.services.parser_service import ParserService
 from app.services.resume_classification_service import ResumeClassificationService
@@ -127,4 +130,64 @@ def get_resume_matching_service(
     return ResumeMatchingService(
         resume_repository=resume_repository,
         ml_model_service=ml_model_service,
+    )
+
+
+# Like the ML model, the LLM service is process-wide: it owns a pooled HTTP
+# client that should be reused, not rebuilt per request. Construction does no
+# network I/O, and with LLM_ENABLED=false it never makes any.
+_llm_service: LLMService | None = None
+_llm_service_lock = threading.Lock()
+
+
+def get_llm_service(
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> LLMService:
+    """Return the process-wide LLM service, creating it on first use."""
+    global _llm_service
+
+    if _llm_service is None:
+        with _llm_service_lock:
+            if _llm_service is None:
+                _llm_service = build_llm_service(settings)
+    return _llm_service
+
+
+def reset_llm_service() -> None:
+    """Drop the cached LLM service. Test-support only."""
+    global _llm_service
+    with _llm_service_lock:
+        _llm_service = None
+
+
+async def shutdown_llm_service() -> None:
+    """Close the LLM service's HTTP client, if one was ever created."""
+    service = _llm_service
+    if service is not None:
+        await service.aclose()
+
+
+def get_resume_extraction_repository(
+    db: Annotated[AsyncSession, Depends(get_db)],
+) -> ResumeExtractionRepository:
+    return ResumeExtractionRepository(db)
+
+
+def get_extraction_service(
+    resume_repository: Annotated[ResumeRepository, Depends(get_resume_repository)],
+    extraction_repository: Annotated[
+        ResumeExtractionRepository, Depends(get_resume_extraction_repository)
+    ],
+    parsed_resume_repository: Annotated[
+        ParsedResumeRepository, Depends(get_parsed_resume_repository)
+    ],
+    parser_service: Annotated[ParserService, Depends(get_parser_service)],
+    llm_service: Annotated[LLMService, Depends(get_llm_service)],
+) -> ExtractionService:
+    return ExtractionService(
+        resume_repository=resume_repository,
+        extraction_repository=extraction_repository,
+        parsed_resume_repository=parsed_resume_repository,
+        parser_service=parser_service,
+        llm_service=llm_service,
     )

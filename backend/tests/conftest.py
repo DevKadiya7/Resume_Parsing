@@ -18,6 +18,7 @@ from collections.abc import AsyncGenerator
 # volume would trip the default rate limit and fail unrelated tests.
 os.environ.setdefault("RATE_LIMIT_UPLOAD", "100000/minute")
 os.environ.setdefault("RATE_LIMIT_PARSE", "100000/minute")
+os.environ.setdefault("RATE_LIMIT_LLM", "100000/minute")
 
 import tempfile  # noqa: E402
 
@@ -30,6 +31,7 @@ from sqlalchemy.ext.asyncio import (  # noqa: E402
     create_async_engine,
 )
 
+from app.api.deps import reset_llm_service  # noqa: E402
 from app.core.config import Settings, get_settings  # noqa: E402
 from app.db.database import Base, get_db  # noqa: E402
 from app.main import app  # noqa: E402
@@ -88,6 +90,10 @@ async def client(tmp_path) -> AsyncGenerator[AsyncClient, None]:
             DATABASE_URL="sqlite+aiosqlite:///:memory:",
             UPLOAD_DIRECTORY=str(tmp_path),
             MAX_FILE_SIZE=TEN_MB,
+            # Hermetic: a developer's real backend/.env must never turn on the
+            # paid LLM (or supply a key) inside the automated test suite.
+            LLM_ENABLED=False,
+            OPENAI_API_KEY=None,
         )
 
     app.dependency_overrides[get_db] = _override_get_db
@@ -98,5 +104,6 @@ async def client(tmp_path) -> AsyncGenerator[AsyncClient, None]:
         yield async_client
 
     app.dependency_overrides.clear()
+    reset_llm_service()
     async with test_engine.begin() as conn:
         await conn.run_sync(Base.metadata.drop_all)

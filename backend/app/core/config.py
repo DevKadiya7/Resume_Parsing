@@ -1,7 +1,7 @@
 import enum
 from functools import lru_cache
 
-from pydantic import model_validator
+from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -45,6 +45,8 @@ class Settings(BaseSettings):
 
     RATE_LIMIT_UPLOAD: str = "20/minute"
     RATE_LIMIT_PARSE: str = "20/minute"
+    # LLM calls cost money per request, so they get their own, tighter limit.
+    RATE_LIMIT_LLM: str = "10/minute"
 
     LOG_FORMAT: str = "text"  # "text" (human-readable console) or "json" (structured)
 
@@ -57,6 +59,23 @@ class Settings(BaseSettings):
     # estimators usually load across patch versions, and refusing to serve is
     # worse than a logged warning for a difference that is normally benign.
     ML_STRICT_VERSION_CHECK: bool = False
+
+    # --- LLM integration (see docs/LLM_RAG_ARCHITECTURE.md) ----------------
+    # Opt-in: with LLM_ENABLED=false (the default) no network call is ever
+    # made and every pre-existing feature behaves exactly as before.
+    LLM_ENABLED: bool = False
+    # SecretStr so the key is masked in repr()/logs/tracebacks. Never has a
+    # default value, and is only ever read from the environment / .env.
+    OPENAI_API_KEY: SecretStr | None = None
+    OPENAI_MODEL: str = "gpt-4o-mini"
+    OPENAI_EMBEDDING_MODEL: str = "text-embedding-3-small"
+    # Overridable for Azure/OpenAI-compatible gateways and for tests.
+    OPENAI_BASE_URL: str = "https://api.openai.com/v1"
+    LLM_TIMEOUT_SECONDS: float = Field(default=30.0, gt=0)
+    LLM_MAX_RETRIES: int = Field(default=3, ge=0, le=10)
+    LLM_RETRY_BASE_DELAY_SECONDS: float = Field(default=0.5, ge=0)
+    # Hard cap on untrusted text placed in one prompt (cost + injection surface).
+    LLM_MAX_INPUT_CHARS: int = Field(default=24000, ge=1000)
 
     @staticmethod
     def _split_comma_separated(value: str) -> list[str]:
