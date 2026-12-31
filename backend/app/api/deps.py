@@ -18,6 +18,7 @@ from app.services.ml_model_service import MLModelService
 from app.services.parser_service import ParserService
 from app.services.resume_classification_service import ResumeClassificationService
 from app.services.resume_management_service import ResumeManagementService
+from app.services.resume_matching_service import ResumeMatchingService
 from app.services.resume_parsing_service import ResumeParsingService
 from app.services.upload_service import UploadService
 
@@ -114,6 +115,16 @@ def get_resume_classification_service(
     ml_model_service: Annotated[MLModelService, Depends(get_ml_model_service)],
 ) -> ResumeClassificationService:
     return ResumeClassificationService(
+        resume_repository=resume_repository,
+        ml_model_service=ml_model_service,
+    )
+
+
+def get_resume_matching_service(
+    resume_repository: Annotated[ResumeRepository, Depends(get_resume_repository)],
+    ml_model_service: Annotated[MLModelService, Depends(get_ml_model_service)],
+) -> ResumeMatchingService:
+    return ResumeMatchingService(
         resume_repository=resume_repository,
         ml_model_service=ml_model_service,
     )

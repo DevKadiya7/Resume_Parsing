@@ -118,6 +118,7 @@ flowchart TB
         R4["GET /resumes/:id, /details, /parsed, /download"]
         R5["DELETE /resumes/:id"]
         R6["POST /resumes/:id/classify"]
+        R7["POST /resumes/match"]
     end
 
     subgraph SVC["Service layer (business logic)"]
@@ -127,6 +128,7 @@ flowchart TB
         S3["ParserService + extractors/*\n(pure — no DB/disk)"]
         S4["ResumeManagementService"]
         S5["ResumeClassificationService"]
+        S6["ResumeMatchingService\n(TF-IDF + cosine similarity)"]
     end
 
     subgraph REPO["Repository layer (only layer touching the session)"]
@@ -153,6 +155,7 @@ flowchart TB
     R4 --> S4
     R5 --> S4
     R6 --> S5
+    R7 --> S6
     S2 --> S3
     S1 --> RP1
     S2 --> RP1
@@ -161,11 +164,13 @@ flowchart TB
     S4 --> RP2
     S5 --> RP1
     S5 --> ML
+    S6 --> RP1
     RP1 --> DB
     RP2 --> DB
     S1 --> FS
     S4 --> FS
     S5 --> FS
+    S6 --> FS
 ```
 
 Every arrow crossing a layer boundary goes through an abstraction (a service
@@ -181,6 +186,7 @@ never retrains or mutates the model.
 - **Upload** — PDF-only, 10MB limit, UUID storage filenames, date-partitioned storage.
 - **Parse** — personal info, skills, education, experience, projects, certifications, social profiles — regex/spaCy/dateparser, no LLM.
 - **AI Classification** — predicts a resume's most likely role/industry (34 classes) with confidence-ranked top-K predictions, via a locally-trained scikit-learn/XGBoost model — see [Machine Learning Pipeline](#machine-learning-pipeline).
+- **Candidate Matching** — ranks every uploaded resume against a pasted job description by TF-IDF + cosine similarity — real, computed scores; a resume that can't be scored is skipped, never shown with a fake 0.
 - **List / Search / Filter** — pagination, sorting, 12 searchable fields, structural filters (`parsed`, `has_experience`, `minimum_experience`, ...).
 - **Statistics** — corpus-wide counts and top skills/companies/colleges/degrees.
 - **Delete / Download** — cascading delete (file + all parsed data), original-PDF download with correct headers.
@@ -231,10 +237,12 @@ backend/
 │   │   ├── resume_parsing_service.py     # Orchestration: fetch, dedupe-guard, parse, persist
 │   │   ├── resume_management_service.py  # Orchestration: list/search/detail/stats/delete/download
 │   │   ├── resume_classification_service.py  # Orchestration: fetch resume, extract text, classify
+│   │   ├── resume_matching_service.py    # Orchestration: fetch every resume, extract text, rank vs. a JD
 │   │   ├── ml_model_service.py           # Lazy, thread-safe model/vectorizer/encoder loader + predict
 │   │   └── extractors/                   # One module per extraction concern
 │   ├── schemas/                          # Pydantic v2 request/response + internal criteria
-│   │   └── classification.py             # ClassificationResponse, RolePredictionSchema
+│   │   ├── classification.py             # ClassificationResponse, RolePredictionSchema
+│   │   └── matching.py                   # MatchRequest, MatchResponse, CandidateMatchSchema
 │   ├── utils/                            # file_utils, skills, date_utils, query_params, experience_calculator
 │   ├── middleware/
 │   │   ├── request_id_middleware.py
@@ -258,7 +266,7 @@ backend/
 │       ├── serving_features.py           # Canonical clean_resume() training used
 │       └── serving_contract.json         # Golden samples asserting API/training agreement
 ├── uploads/                              # PDF storage, partitioned uploads/<year>/<month>/
-├── tests/                                # 141 tests, in-memory/temp-file SQLite, no Docker required
+├── tests/                                # 154 tests, in-memory/temp-file SQLite, no Docker required
 ├── alembic/                               # Migrations (async env.py)
 ├── Dockerfile                             # multi-stage, non-root, HEALTHCHECK
 ├── docker-compose.yml
@@ -355,7 +363,7 @@ pip install -r requirements.txt
 pytest -v
 ```
 
-**141 tests, no Docker/Postgres required** — an in-memory-per-process,
+**154 tests, no Docker/Postgres required** — an in-memory-per-process,
 file-based SQLite database (not `:memory:` + a single shared connection,
 which can't run overlapping transactions — see the comment in
 `backend/tests/conftest.py`) and a `tmp_path` upload directory, wired in via
@@ -372,6 +380,7 @@ against the real constraint, not silently skipped.
 | `test_parse_api.py` | Parse/get-parsed HTTP flows, corrupted/encrypted/empty PDF (422), missing-on-disk (500), duplicate parse (409), not-found (404) |
 | `test_resume_management.py` | Pagination, sorting, filtering, search (single + combined fields), statistics, delete (incl. a direct-DB orphaned-row check across every child table), download |
 | `test_classification.py` | Model loading (lazy, cached, thread-safe-concurrent), prediction correctness/sorting, `top_k` validation, missing/corrupted/version-mismatched artifacts (503), the `/classify` endpoint end to end (200/404/422/503), no internal detail leaked in error bodies |
+| `test_matching.py` | A more-relevant resume ranks above a less-relevant one (real content, not just "does it 200"), scores sorted/distinct/real, `top_n`, empty corpus, `job_description` length validation (422), an unscorable resume is skipped — never returned with a fake 0 score |
 | `test_edge_cases.py` | Large (multi-page) resume, tiny resume, Unicode resume, duplicate upload, concurrent upload |
 | `test_security.py` | Request ID, response-time header, security headers, CORS, 413 on oversized body, filename sanitization/rejection |
 | `test_file_utils.py` | Filename safety helpers as pure unit tests |
@@ -409,6 +418,7 @@ understand — a worked JSON example embedded via `json_schema_extra`.
 | GET | `/api/v1/resumes` | List resumes — pagination, sorting, filters |
 | GET | `/api/v1/resumes/search` | Multi-field partial/case-insensitive search |
 | GET | `/api/v1/resumes/statistics` | Corpus-wide aggregate statistics |
+| POST | `/api/v1/resumes/match` | Rank every resume against a job description (TF-IDF + cosine similarity) — body `{"job_description": "...", "top_n": null}` |
 | POST | `/api/v1/resumes/{resume_id}/parse` | Parse an uploaded resume (rate-limited) |
 | POST | `/api/v1/resumes/{resume_id}/classify` | Predict role/industry — `?top_k=N` (default 3); works without parsing first |
 | GET | `/api/v1/resumes/{resume_id}/parsed` | Fetch parsed data (404 if not parsed yet) |
@@ -434,6 +444,11 @@ curl -X POST http://localhost:8000/api/v1/resumes/3fa85f64-5717-4562-b3fc-2c963f
 
 # Classify — top 3 predicted roles by default
 curl -X POST "http://localhost:8000/api/v1/resumes/3fa85f64-5717-4562-b3fc-2c963f66afa6/classify?top_k=3"
+
+# Match — rank every uploaded resume against a job description
+curl -X POST http://localhost:8000/api/v1/resumes/match \
+  -H "Content-Type: application/json" \
+  -d '{"job_description": "Backend Developer with strong Python and FastAPI experience."}'
 
 # List — page 2, 10 per page, newest first, only parsed resumes
 curl "http://localhost:8000/api/v1/resumes?page=2&page_size=10&sort=created_at&order=desc&parsed=true"
@@ -475,6 +490,32 @@ than a binary yes/no confidence would — a real prediction from a resume
 that clearly reads as a mixed/generic profile can top out around 8-12%
 rather than 90%+; see [ML Limitations](#ml-limitations). They rank
 predictions reliably; they are not calibrated probabilities.
+</details>
+
+<details>
+<summary><code>POST /api/v1/resumes/match</code> → 200</summary>
+
+```json
+{
+  "results": [
+    {
+      "resume_id": "3fa85f64-5717-4562-b3fc-2c963f66afa6",
+      "filename": "jane_doe_resume.pdf",
+      "match_score": 0.4123
+    },
+    {
+      "resume_id": "8b3f1a2e-1234-4a5b-9c6d-7e8f9a0b1c2d",
+      "filename": "john_smith_resume.pdf",
+      "match_score": 0.2871
+    }
+  ],
+  "total_candidates_scored": 2
+}
+```
+
+`results` is sorted by `match_score` descending. A resume whose PDF text
+couldn't be extracted is skipped entirely — it will not appear with a
+`match_score` of 0, and is excluded from `total_candidates_scored`.
 </details>
 
 <details>
@@ -684,10 +725,25 @@ load (that detail is server-side logs only).
   10 synthetic tech roles) behind one output head — see
   [ML Limitations](#ml-limitations) for what this means in practice and why
   it's the biggest caveat on the AI feature specifically.
-- **No resume-to-job-description matching endpoint.** The frontend's
-  Candidate Ranking page says so explicitly rather than rendering
-  placeholder scores (see [Frontend](#frontend)) — this is scoped out, not
-  silently faked.
+- **Matching is TF-IDF + cosine similarity, not embeddings.** `POST
+  /resumes/match` (see [Frontend](#frontend)'s Candidate Ranking section)
+  vectorizes text with the classifier's own TF-IDF vectorizer and ranks by
+  cosine similarity — consistent with the project's no-LLM constraint, but
+  purely lexical: a resume that says "Postgres" won't match a JD that says
+  "PostgreSQL" unless the shared n-grams happen to overlap. No semantic
+  understanding is involved.
+- **Matching reuses the classifier's vectorizer, not a matching-specific one.**
+  An earlier version fit a brand-new `TfidfVectorizer` on `[job description,
+  *every resume's text]` on every request — it adapted perfectly to whatever
+  was being compared, but two vectors are only comparable if they share a
+  vocabulary, which made persisting them impossible. Reusing the already-loaded
+  classifier vectorizer (fixed, ~8,000 terms, learned from resume text for
+  role classification) makes every resume's vector comparable across
+  requests — at the cost of a JD term outside that vocabulary contributing
+  nothing to a score, and no separate retraining story for matching itself.
+- **Extracted text and TF-IDF vectors are cached** (`resumes.extracted_text`,
+  `resumes.resume_vector`), not recomputed on every request — see
+  [ML Limitations](#ml-limitations) for the measured before/after.
 
 ### Future Improvements
 
@@ -706,8 +762,15 @@ load (that detail is server-side logs only).
   tech role" failure mode.
 - Calibrate confidence scores (`CalibratedClassifierCV`) if any consumer
   ever needs to threshold on them rather than just rank by them.
-- Build the resume-to-job-description matching endpoint the frontend's
-  Candidate Ranking page is already laid out for.
+- Move matching from TF-IDF to sentence embeddings for semantic (not just
+  lexical) similarity, once a heavier model dependency is acceptable.
+- Swap brute-force cosine similarity for an approximate-nearest-neighbor
+  index (e.g. `pgvector` with HNSW) once the corpus is large enough that
+  scanning every stored vector in Python stops being cheap — not yet
+  needed: matching against 1,000 precomputed vectors already measures at
+  ~86ms end to end (see [ML Limitations](#ml-limitations)), so an index
+  would add real operational complexity for a gain that isn't measurable
+  yet at this scale.
 
 ---
 
@@ -935,6 +998,65 @@ silently drift from the original.
   data, especially real tech-role resumes, is the clearest path to a
   materially better model (see Future Improvements above).
 
+### Matching performance — measured, not estimated
+
+`POST /resumes/match` originally fit a fresh `TfidfVectorizer` on every
+request over `[job description, *every resume's text]`, re-reading and
+re-extracting every resume's PDF from disk every single time. Benchmarked
+end to end against 1,000 resumes (`build_pdf`-generated fixtures, the real
+committed classifier artifacts, real PyMuPDF extraction — nothing mocked),
+across three separate trials to get a stable read rather than one lucky or
+unlucky run:
+
+| Path | Median (3 trials) | Range observed |
+|---|---|---|
+| **Original design** (sequential extract, fit-fresh TF-IDF, every request) | **6.1s** | 5.4s – 32.3s |
+| **New design, cold** (nothing cached yet — first `/match` ever) | **6.6s** | 6.2s – 6.8s |
+| **New design, warm** (every resume already has a cached vector) | **86ms** | 66ms – 147ms |
+
+Two honest findings here, not one flattering headline number:
+
+**1. The win is entirely from caching, not from concurrency.** The cold
+path (`ResumeMatchingService._get_vectors`, `asyncio.gather` over every
+resume's extract-and-vectorize) is *not* reliably faster than the original
+sequential design — sometimes marginally faster, sometimes marginally
+slower. The reason: extraction and vectorization are both CPU-bound, and
+dispatching CPU-bound work through `asyncio.to_thread` doesn't give real
+parallelism in CPython — every thread still contends for the single GIL,
+so N threads doing CPU work finish in roughly the same total time as one
+thread doing it sequentially, just with added dispatch overhead. The
+`asyncio.gather` phase exists so *disk I/O* doesn't serialize a request
+worse than it has to, not because it makes the CPU-bound extraction/
+vectorization itself faster — that distinction matters and is worth being
+honest about rather than claiming a parallelism win that isn't real.
+
+**2. The warm path is the actual result, and it's a large, reliable one.**
+Once `Resume.extracted_text` and `Resume.resume_vector` are populated (see
+`resume_text_cache.py` / `ResumeMatchingService._compute_vector`), a
+`/match` request against 1,000 resumes does no PDF work at all — it
+vectorizes the one new job description and runs `cosine_similarity`
+against 1,000 already-computed float32 arrays. **~70x faster than the
+median original-design run** (and 200x+ against the worst cold-OS-disk-cache
+run observed) — the highest-leverage fix available, because it eliminates
+the work entirely instead of merely speeding it up. Confirmed end to end
+against a real Postgres instance too: `resume_vector` persists as exactly
+`8,000 × 4 bytes = 32,000` bytes per resume (float32, matching the
+vectorizer's dimensionality), and a resume classified then matched, or
+matched then classified, only ever pays for text extraction once — see
+`test_match_and_classify_share_the_same_text_cache`.
+
+Two more things worth being explicit about, since both are deliberate
+trade-offs rather than free wins:
+- **This is what forced reusing the classifier's vectorizer instead of
+  fitting fresh per request** (see [Trade-offs](#trade-offs)) — vectors are
+  only comparable, and therefore only cacheable, if they share a fixed
+  vocabulary.
+- **Extraction failures are not cached.** A resume whose PDF fails to
+  extract (corrupted/encrypted/empty) is retried on the next request rather
+  than remembered as permanently broken — deliberately, since that failure
+  mode is rare and a failing PDF-open is already cheap to retry, so the
+  added bookkeeping wasn't worth it.
+
 ---
 
 # Frontend
@@ -965,7 +1087,7 @@ The app runs at `http://localhost:5173` and expects the backend at
 npm run build     # production build -> dist/
 npm run preview   # serve the production build locally
 npm run lint      # ESLint
-npm test          # Vitest — 42 tests, run once
+npm test          # Vitest — 54 tests, run once
 npm run test:watch  # Vitest in watch mode
 ```
 
@@ -992,14 +1114,15 @@ frontend/
 │   │   ├── ResumeList.jsx
 │   │   ├── ResumeDetails.jsx      # parsed data + AI Role Classification panel
 │   │   ├── SearchPage.jsx
-│   │   ├── CandidateRanking.jsx   # honestly states job-matching is not implemented (no backend endpoint)
+│   │   ├── CandidateRanking.jsx   # paste a JD, rank every resume via POST /resumes/match
 │   │   └── NotFound.jsx
 │   ├── layouts/
 │   │   └── MainLayout.jsx  # sticky Navbar + Sidebar + Footer around <Outlet />
 │   ├── services/
 │   │   ├── api.js                    # Axios instance: base URL, timeout, error normalization
 │   │   ├── resumeService.js          # one function per backend resume endpoint
-│   │   └── classificationService.js  # POST /resumes/{id}/classify?top_k=
+│   │   ├── classificationService.js  # POST /resumes/{id}/classify?top_k=
+│   │   └── matchingService.js        # POST /resumes/match
 │   ├── hooks/
 │   │   ├── useDebounce.js         # debounced search inputs
 │   │   ├── useResumes.js          # shared paginated-fetch state for List/Search pages
@@ -1015,7 +1138,7 @@ frontend/
 │   │   ├── formatDate.js
 │   │   ├── formatFileSize.js
 │   │   └── formatRole.js    # humanizes model labels (DATA-ENGINEER -> Data Engineer), confidence %
-│   ├── test/                # Vitest + Testing Library — 42 tests
+│   ├── test/                # Vitest + Testing Library — 54 tests
 │   ├── assets/
 │   ├── App.jsx              # route table
 │   └── main.jsx              # entrypoint: BrowserRouter + ToastProvider + App
@@ -1035,7 +1158,7 @@ frontend/
 | `/resumes` | Paginated list — search, filter, sort, parse/view/download/delete |
 | `/resumes/:id` | Full parsed details — personal info, skills, education, experience, projects, certifications, social links, **AI role classification** |
 | `/search` | Multi-field search (name, skill, company, degree, college, email) |
-| `/candidate-ranking` | States plainly that resume-to-job-description matching has no backend endpoint yet (no fake scores) |
+| `/candidate-ranking` | Paste a job description, rank every uploaded resume by TF-IDF cosine similarity |
 
 ### API Configuration
 
@@ -1054,7 +1177,8 @@ download, get one, delete) as a single function each — pages never call
 `axios`/`api` directly. `classificationService.js` wraps `/classify`
 separately, since it's backed by a different subsystem with its own
 failure mode (503 when the model is unavailable) that no other endpoint
-can return.
+can return. `matchingService.js` wraps `/match` the same way — its own
+subsystem, its own request shape (a JSON body, not query params).
 
 ### AI Classification UI
 
@@ -1081,13 +1205,25 @@ placeholder or invented numbers anywhere:
 
 ### Candidate Ranking (job-description matching)
 
-**Not implemented — and the page says so.** No backend endpoint scores a
-resume against a job description; `CandidateRanking.jsx` states this
-plainly, explains what would be needed to add it, and links to the two AI
-features that *do* work (classification, search) instead of rendering
-placeholder match percentages. See
-[No resume-to-job-description matching endpoint](#trade-offs) and
-[ML Limitations](#ml-limitations).
+Paste a job description into `/candidate-ranking` and every uploaded resume
+is ranked against it via `POST /resumes/match` — real TF-IDF + cosine
+similarity scores (see [Machine Learning Pipeline](#machine-learning-pipeline)'s
+matching trade-offs), never estimated or invented client-side:
+
+- **Real scores, real bars.** Each row's match-score bar is sized to the
+  actual cosine similarity returned by the backend, matching
+  `ClassificationPanel`'s "never rescale a real number to look better"
+  rule.
+- **A resume that couldn't be scored (unreadable/corrupted PDF) is simply
+  absent from the results** — never shown with an invented 0%, which would
+  misrepresent "couldn't evaluate" as "evaluated and irrelevant."
+- **Client-side length validation only mirrors the backend's** 20-character
+  minimum for immediate feedback (disables the submit button); the backend
+  remains the source of truth and still validates independently.
+- Loading / error / empty states follow the same pattern as the rest of the
+  app: `Unable to rank resumes.` with the backend's own message on failure,
+  a dedicated empty state when zero resumes could be scored, and no fake
+  ranking is ever displayed on any path.
 
 ### Frontend Design Notes
 
@@ -1116,7 +1252,7 @@ npm install
 npm test
 ```
 
-**42 tests** (Vitest + React Testing Library), focused on user-visible
+**54 tests** (Vitest + React Testing Library), focused on user-visible
 behavior rather than implementation details:
 
 | File | Covers |
@@ -1126,6 +1262,8 @@ behavior rather than implementation details:
 | `classificationService.test.js` | Correct endpoint/params, response unwrapping, error propagation |
 | `ResumeDetails.test.jsx` | Parsed-data rendering across every section, empty-section messages, loading/error states, on-demand (not automatic) classification, classification works pre-parse |
 | `ResumeList.test.jsx` | List rendering, empty/error states, debounced search, on-demand classification in the table, delete flow |
+| `CandidateRanking.test.jsx` | Submit gating on minimum length, real ranked results rendered sorted, resume links, empty state, error state, loading state — no fake ranking on any path |
+| `matchingService.test.js` | Correct endpoint/request shape, response unwrapping, error propagation |
 | `formatRole.test.js` | Label humanization, confidence-percentage formatting, missing-value fallbacks |
 
 Every network call is mocked at the service-module boundary

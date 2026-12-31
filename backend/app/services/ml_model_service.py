@@ -145,6 +145,37 @@ class MLModelService:
         """Human-readable model identity, for logging and API responses."""
         return self._get_bundle().version
 
+    def vectorize(self, text: str) -> np.ndarray:
+        """Return the dense TF-IDF vector for `text`, using the loaded vectorizer.
+
+        Exists so `ResumeMatchingService` can turn resume/job-description
+        text into a vector *comparable across requests* without loading its
+        own separate vectorizer — reusing this one means every resume's
+        stored vector and every job description share the same fixed
+        vocabulary, which is what makes persisting per-resume vectors valid
+        at all (two vectors are only comparable if the same dimension means
+        the same word in both). The trade-off: this vocabulary was learned
+        from the role-classification training corpus, not from arbitrary
+        job-description text, so a JD term outside it contributes nothing
+        to a similarity score — see `ResumeMatchingService` for the fuller
+        explanation of why that trade was made anyway.
+
+        Raises `ModelUnavailableException` on the same conditions `predict`
+        does (artifacts missing/corrupted). Never raises for empty text —
+        unlike classification, a resume with no extractable text is simply
+        the caller's problem to skip, not this method's to reject.
+        """
+        bundle = self._get_bundle()
+        cleaned = clean_text(text)
+        try:
+            vector = bundle.vectorizer.transform([cleaned]).toarray()[0]
+        except Exception as exc:
+            logger.exception("Vectorization failed")
+            raise ModelUnavailableException(
+                "Resume classification service is currently unavailable."
+            ) from exc
+        return vector.astype(np.float32)
+
     def predict(self, text: str, top_k: int = 3) -> list[RolePrediction]:
         """Classify `text`, returning the `top_k` roles by descending confidence.
 

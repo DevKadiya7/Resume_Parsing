@@ -92,3 +92,20 @@ export const RESUME_DETAILS = {
     social_profiles: [{ platform: "LINKEDIN", url: "linkedin.com/in/janedoe" }],
   },
 };
+
+/** A realistic `POST /resumes/match` response. */
+export const MATCH_RESULT = {
+  results: [
+    {
+      resume_id: "3fa85f64-5717-4562-b3fc-2c963f66afa6",
+      filename: "jane_doe_resume.pdf",
+      match_score: 0.4123,
+    },
+    {
+      resume_id: "8b3f1a2e-1234-4a5b-9c6d-7e8f9a0b1c2d",
+      filename: "john_smith_resume.pdf",
+      match_score: 0.2871,
+    },
+  ],
+  total_candidates_scored: 2,
+};

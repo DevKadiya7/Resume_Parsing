@@ -9,7 +9,7 @@ makes the service layer trivially testable with a fake repository.
 import uuid
 from datetime import date
 
-from sqlalchemy import and_, delete, func, select
+from sqlalchemy import and_, delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.certification import Certification
@@ -64,6 +64,37 @@ class ResumeRepository:
         result = await self._db.execute(delete(Resume).where(Resume.id == resume_id))
         await self._db.commit()
         return result.rowcount > 0
+
+    async def get_all(self) -> list[Resume]:
+        """Fetch every uploaded resume, unpaginated.
+
+        Used by `ResumeMatchingService`, which has to score *every* resume
+        against a submitted job description in one request rather than a
+        page at a time — there is no natural "page" boundary for a ranking.
+        Each resume's `extracted_text`/`resume_vector` cache columns come
+        back with it, so the service can tell at a glance which resumes
+        still need work done before they can be scored.
+        """
+        return list((await self._db.scalars(select(Resume))).all())
+
+    async def save_extracted_text(self, resume_id: uuid.UUID, text: str) -> None:
+        """Cache a resume's extracted PDF text, computed once, reused after.
+
+        A plain `UPDATE` rather than fetch-mutate-commit: the caller already
+        holds the `Resume` object it wants to update (it just extracted text
+        *from* it), so re-fetching it here would be a wasted round trip.
+        """
+        await self._db.execute(
+            update(Resume).where(Resume.id == resume_id).values(extracted_text=text)
+        )
+        await self._db.commit()
+
+    async def save_resume_vector(self, resume_id: uuid.UUID, vector: bytes) -> None:
+        """Cache a resume's TF-IDF vector (see `Resume.resume_vector` for the format)."""
+        await self._db.execute(
+            update(Resume).where(Resume.id == resume_id).values(resume_vector=vector)
+        )
+        await self._db.commit()
 
     # -- Listing -----------------------------------------------------------
 

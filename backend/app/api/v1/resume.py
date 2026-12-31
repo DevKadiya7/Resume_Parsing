@@ -17,6 +17,7 @@ from fastapi.responses import FileResponse
 from app.api.deps import (
     get_resume_classification_service,
     get_resume_management_service,
+    get_resume_matching_service,
     get_resume_parsing_service,
     get_upload_service,
 )
@@ -24,6 +25,7 @@ from app.core.config import get_settings
 from app.core.logger import get_logger
 from app.core.rate_limiter import limiter
 from app.schemas.classification import ClassificationResponse
+from app.schemas.matching import MatchRequest, MatchResponse
 from app.schemas.parsed_resume import ParseResumeResponse
 from app.schemas.resume import ErrorResponse, ResumeUploadResponse
 from app.schemas.resume_management import (
@@ -37,6 +39,7 @@ from app.schemas.resume_management import (
 from app.schemas.resume_query import ResumeListCriteria, ResumeSearchCriteria
 from app.services.resume_classification_service import DEFAULT_TOP_K, ResumeClassificationService
 from app.services.resume_management_service import ResumeManagementService
+from app.services.resume_matching_service import ResumeMatchingService
 from app.services.resume_parsing_service import ResumeParsingService
 from app.services.upload_service import UploadService
 from app.utils.query_params import ensure_known_query_params
@@ -236,6 +239,42 @@ async def get_statistics(
 ) -> StatisticsResponse:
     ensure_known_query_params(request, set())
     return await service.get_statistics()
+
+
+@router.post(
+    "/match",
+    response_model=MatchResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Rank resumes against a job description",
+    description=(
+        "Scores every uploaded resume against a job description using "
+        "TF-IDF + cosine similarity (no LLM, no external AI API) and "
+        "returns them ranked by `match_score` (0-1), descending. Runs "
+        "against each resume's extracted PDF text directly, so resumes do "
+        "**not** need to be parsed first. Extracted text and TF-IDF vectors "
+        "are cached on first use, so only newly-added resumes cost anything "
+        "beyond the first request. A resume whose text can't be extracted "
+        "is skipped — never scored as 0 — and excluded from "
+        "`total_candidates_scored`."
+    ),
+    responses={
+        422: {"model": ErrorResponse, "description": "job_description too short/long"},
+        503: {
+            "model": ErrorResponse,
+            "description": "Vectorizer unavailable or incompatible (shared with /classify)",
+        },
+    },
+)
+async def match_resumes_to_job(
+    request: MatchRequest,
+    service: Annotated[ResumeMatchingService, Depends(get_resume_matching_service)],
+) -> MatchResponse:
+    logger.info(
+        "Match request received: job_description_length=%d top_n=%s",
+        len(request.job_description),
+        request.top_n,
+    )
+    return await service.match_resumes(request.job_description, top_n=request.top_n)
 
 
 @router.post(

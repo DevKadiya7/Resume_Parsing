@@ -1,21 +1,21 @@
 """Use-case orchestration for classifying a stored resume.
 
-Fetches the resume record, reads its PDF, extracts the text, and hands that
-to `MLModelService` — the same shape as `ResumeParsingService`, keeping the
-API route a thin adapter with no ML logic in it.
+Fetches the resume record, gets its extracted text (cached after the first
+call — see `resume_text_cache`), and hands that to `MLModelService` — the
+same shape as `ResumeParsingService`, keeping the API route a thin adapter
+with no ML logic in it.
 """
 
 import asyncio
 import uuid
-from pathlib import Path
 
 from app.core.logger import get_logger
-from app.exceptions.custom_exceptions import ResumeNotFoundException, StorageException
+from app.exceptions.custom_exceptions import ResumeNotFoundException
 from app.models.resume import Resume
 from app.repositories.resume_repository import ResumeRepository
 from app.schemas.classification import ClassificationResponse, RolePredictionSchema
-from app.services.extractors import text_extractor
 from app.services.ml_model_service import MLModelService
+from app.services.resume_text_cache import get_or_extract_text
 
 logger = get_logger(__name__)
 
@@ -47,10 +47,9 @@ class ResumeClassificationService:
 
         logger.info("Classification started: resume_id=%s top_k=%d", resume_id, top_k)
 
-        pdf_bytes = await self._read_pdf_bytes(resume)
-        # Both extraction and scoring are blocking and CPU-bound; off the
-        # event loop so one classification cannot stall unrelated requests.
-        text = await asyncio.to_thread(text_extractor.extract_text, pdf_bytes)
+        text = await get_or_extract_text(resume, self._resume_repository)
+        # Scoring is blocking and CPU-bound; off the event loop so one
+        # classification cannot stall unrelated requests.
         predictions = await asyncio.to_thread(self._ml_model_service.predict, text, top_k)
 
         best = predictions[0]
@@ -77,11 +76,3 @@ class ResumeClassificationService:
         if resume is None:
             raise ResumeNotFoundException("Resume not found.")
         return resume
-
-    @staticmethod
-    async def _read_pdf_bytes(resume: Resume) -> bytes:
-        try:
-            return await asyncio.to_thread(Path(resume.storage_path).read_bytes)
-        except OSError as exc:
-            logger.exception("Stored resume file missing on disk: resume_id=%s", resume.id)
-            raise StorageException("The stored resume file could not be read from disk.") from exc
