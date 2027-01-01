@@ -26,11 +26,12 @@ actually support, and stores the result as a **versioned record**. It is
 fails, the original regex/spaCy parser produces the result instead — so the
 application works fully with no API key.
 
-> **Scope of the LLM work so far.** Implemented: the provider layer and
-> structured resume extraction (below). **Not implemented yet:** embeddings,
-> pgvector, RAG retrieval, semantic matching, a recruitment chatbot, any
-> frontend UI for the LLM features, and authentication. See the
-> [Roadmap](#roadmap).
+> **Scope of the LLM work so far.** Implemented: the provider layer,
+> structured resume extraction, and resume embeddings with PostgreSQL
+> pgvector (chunking, versioned storage, caching, cosine-similarity search —
+> retrieval infrastructure only). **Not implemented yet:** RAG answer
+> generation, semantic candidate matching, a recruitment chatbot, any frontend
+> UI for the LLM features, and authentication. See the [Roadmap](#roadmap).
 
 This is the **single README for `backend/`, `backend/ml/`, and `frontend/`**;
 none of those subdirectories has its own. The design of the LLM/RAG upgrade
@@ -63,12 +64,14 @@ Everything listed here is implemented and covered by automated tests.
 - **Grounding checks** — emails, phones, links, names, skills, employers, institutions and similar claims that cannot be found in the resume text are dropped and counted.
 - **Automatic regex fallback** — used when the LLM is disabled, unconfigured, times out, errors, or returns invalid output.
 - **Versioned extraction storage** — every run is a new row in `resume_extractions` with its method, model, prompt version, status and timestamp; identical work is reused, not repeated.
+- **Resume embeddings with pgvector** — resumes are split into sections and chunks (contact details removed first), embedded, and stored in `embedding_chunks` (`vector(1536)`, HNSW cosine index); unchanged text is never re-embedded. Requires `LLM_ENABLED=true` and a pgvector-enabled PostgreSQL.
+- **Cosine-similarity chunk search** — `POST /api/v1/embeddings/search` with resume/section filters. Retrieval only: no answer generation yet.
 - **XGBoost resume classification** — 34 classes, top-K predictions with confidence (existing).
 - **TF-IDF candidate matching** — rank all resumes against a job description (existing).
 - **FastAPI REST APIs** — list/search/filter/statistics/download/delete, rate limiting, security headers, request IDs.
 - **PostgreSQL and SQLAlchemy** — async SQLAlchemy 2.0, Alembic migrations.
 - **Docker support** — multi-stage backend image, Docker Compose with Postgres.
-- **Automated testing** — 271 backend tests and 54 frontend tests (see [Testing](#testing)).
+- **Automated testing** — 381 backend tests (357 on SQLite + 24 on real PostgreSQL/pgvector) and 54 frontend tests (see [Testing](#testing)).
 
 ## Technology Stack
 
@@ -360,7 +363,7 @@ backend/
 │       ├── serving_features.py           # Canonical clean_resume() training used
 │       └── serving_contract.json         # Golden samples asserting API/training agreement
 ├── uploads/                              # PDF storage, partitioned uploads/<year>/<month>/
-├── tests/                                # 271 tests, temp-file SQLite, no Docker or paid API calls required
+├── tests/                                # 381 tests: 357 on temp-file SQLite (no Docker, no paid API calls) + 24 PostgreSQL/pgvector integration tests (skipped without the test container)
 ├── alembic/                               # Migrations (async env.py)
 ├── Dockerfile                             # multi-stage, non-root, HEALTHCHECK
 ├── docker-compose.yml
@@ -448,6 +451,8 @@ Then the frontend, in a second terminal: `cd frontend && cp .env.example .env &&
 | `ML_ARTIFACTS_DIRECTORY` | Where `MLModelService` loads the model/vectorizer/encoder/metadata from; relative paths resolve against the backend root | `ml/artifacts` |
 | `ML_STRICT_VERSION_CHECK` | If `True`, a scikit-learn minor-version mismatch between training and serving is a fatal 503 instead of a logged warning | `False` |
 | `RATE_LIMIT_LLM` | slowapi rate-limit string for `POST /llm/parse-resume` (LLM calls cost money, so it is tighter) | `10/minute` |
+| `RATE_LIMIT_EMBEDDINGS` | slowapi rate-limit string for the embedding generate/search endpoints | `20/minute` |
+| `EMBEDDING_DIMENSIONS`, `EMBEDDING_BATCH_SIZE`, `CHUNK_SIZE_CHARS`, `CHUNK_OVERLAP_CHARS`, `EMBEDDING_MAX_CHUNKS_PER_RESUME`, `EMBEDDING_QUERY_CACHE_SIZE` | Embedding and chunking settings — see [Embeddings API](#embeddings-api-phase-3) | `1536`, `64`, `800`, `100`, `200`, `256` |
 | `LLM_*`, `OPENAI_*` | LLM integration — see [LLM Configuration](#llm-configuration) | LLM **off** |
 
 Three files are provided in `backend/`:
@@ -511,6 +516,7 @@ alembic revision --autogenerate -m "Description"  # after changing a model
 | `202608040003_add_query_indexes` | Indexes on every sorted/filtered/searched column |
 | `202609100001_cache_extracted_text` | `resumes.extracted_text` and `resumes.resume_vector` — lazy caches for classification/matching |
 | `202609200001_add_resume_extractions` | `resume_extractions` — versioned LLM/regex extraction results (additive; downgrade drops only this table) |
+| `202610010001_add_embedding_chunks` | `vector` extension (PostgreSQL), `embedding_chunks` with an HNSW cosine index (additive; downgrade drops only this table and keeps the extension). **Needs a pgvector-enabled PostgreSQL** — see [Embeddings API](#embeddings-api-phase-3) |
 
 ### Database Design — `resume_extractions`
 
@@ -555,7 +561,14 @@ pip install -r requirements.txt
 pytest -v
 ```
 
-**271 tests, no Docker/Postgres and no paid API calls required** — an in-memory-per-process,
+**381 tests: 357 need no Docker/Postgres and make no paid API calls; 24 (`test_embeddings_postgres.py`) need the pgvector test container and are reported as *skipped* — never passed — when it is not running:**
+
+```bash
+docker compose -f docker-compose.pgvector-test.yml up -d --wait   # PostgreSQL 16 + pgvector on 127.0.0.1:5433, own volume
+pytest -v -rs                                                      # PGVECTOR_TEST_URL overrides the server
+```
+
+The PostgreSQL tests create and drop their own throwaway database on that server. The 357 others use an in-memory-per-process,
 file-based SQLite database (not `:memory:` + a single shared connection,
 which can't run overlapping transactions — see the comment in
 `backend/tests/conftest.py`) and a `tmp_path` upload directory, wired in via
@@ -573,6 +586,9 @@ against the real constraint, not silently skipped.
 | `test_resume_management.py` | Pagination, sorting, filtering, search (single + combined fields), statistics, delete (incl. a direct-DB orphaned-row check across every child table), download |
 | `test_llm_service.py` | LLM layer (44): HTTPX transport via `MockTransport`, retries/backoff/`Retry-After`, timeouts, missing key, malformed responses, embeddings parsing, `LLM_ENABLED` flag, Pydantic validation, prompt-injection delimiting, no key/prompt in logs |
 | `test_llm_extraction.py` | Extraction (73): schema + date parsing, grounding, LLM-on and LLM-off behaviour, regex fallback for every failure type, reuse/force/versioning, concurrency, legacy-table compatibility, original-PDF preservation, cascade delete, request validation, and an Alembic upgrade/downgrade cycle on SQLite |
+| `test_chunking.py` | Embedding chunker: sections, overlap, sentence safety, size limit, contact-detail removal, empty/malformed text, duplicate chunks, determinism |
+| `test_embeddings.py` | Embedding provider validation/batching/failures, generation, reuse, cache, model change, failure safety, status, job embedding, search ranking and filters, API validation (fake provider, SQLite) |
+| `test_embeddings_postgres.py` | **Real PostgreSQL + pgvector** (needs the test container, otherwise *skipped*): migration upgrade/downgrade, `vector(1536)` storage, wrong-dimension rejection, cosine ordering and scores, metadata filters, HNSW index use, rollback, cascade, end-to-end API |
 | `test_extraction_quality.py` | Regression tests for real-world extraction quality problems |
 | `test_classification.py` | Model loading (lazy, cached, thread-safe-concurrent), prediction correctness/sorting, `top_k` validation, missing/corrupted/version-mismatched artifacts (503), the `/classify` endpoint end to end (200/404/422/503), no internal detail leaked in error bodies |
 | `test_matching.py` | A more-relevant resume ranks above a less-relevant one (real content, not just "does it 200"), scores sorted/distinct/real, `top_n`, empty corpus, `job_description` length validation (422), an unscorable resume is skipped — never returned with a fake 0 score |
@@ -798,6 +814,30 @@ service is currently unavailable."}` — deliberately generic: it never
 reveals the artifacts' filesystem path or which specific file failed to
 load (that detail is server-side logs only).
 </details>
+
+### Embeddings API (Phase 3)
+
+Retrieval infrastructure: chunk resumes, embed the chunks, store them in
+PostgreSQL with pgvector and search them by cosine similarity. It does **not**
+generate answers (RAG) or chat. Full design:
+[docs/LLM_RAG_ARCHITECTURE.md](docs/LLM_RAG_ARCHITECTURE.md#12-phase-3--implemented-embeddings--pgvector)
+and [docs/DATABASE_DESIGN.md](docs/DATABASE_DESIGN.md).
+
+| Endpoint | Purpose |
+|---|---|
+| `POST /api/v1/embeddings/resumes/{resume_id}/generate` | Chunk, embed and store a resume. Idempotent: unchanged text/model/chunking returns `reused: true` with no provider call. `{"force": true}` regenerates. |
+| `POST /api/v1/embeddings/jobs/generate` | Embed a job description (`description`, optional `include_vector`). Not stored; cached in-process. |
+| `GET /api/v1/embeddings/resumes/{resume_id}/status` | `not_generated` / `ready` / `stale` (+ reasons). |
+| `POST /api/v1/embeddings/search` | `query`, `top_k`, optional `resume_ids`, `sections`, `min_score` → chunks with cosine scores. |
+
+Things to know
+
+- **Needs an LLM key and pgvector.** With `LLM_ENABLED=false` (default) generate/search answer `503`; nothing is stored. The PostgreSQL server must provide pgvector. The dev `docker-compose.yml` builds `db` from `backend/docker/postgres/Dockerfile` (`postgres:16-alpine` + pgvector compiled on the same Alpine base; the first `docker compose up --build` takes several minutes). It is built on Alpine on purpose: an **existing** dev volume created by `postgres:16-alpine` keeps working, whereas the Debian-based `pgvector/pgvector` image orders text indexes differently and would need a `REINDEX`. `backend/docker-compose.pgvector-test.yml` is a separate, isolated Debian-based pgvector database on port 5433 for the integration tests.
+- **Privacy.** The name/contact block is never embedded and emails, phone numbers and URLs inside sections are replaced by placeholders before text leaves the service. This is pattern-based, not a guarantee.
+- **Safe failures.** Embeddings are validated (count, dimension, finite) and replaced in one transaction; a failed run leaves existing embeddings unchanged.
+- **Independent of TF-IDF.** `/classify` and `/match` are untouched and still use TF-IDF/XGBoost; `resumes.resume_vector` is not used for embeddings.
+- **Dimension is fixed at 1536** (the column size); another size needs a migration.
+- No authentication yet, so anyone who can reach the API can search resume chunks.
 
 ### LLM Resume Extraction API
 
@@ -1723,10 +1763,10 @@ The LLM/RAG upgrade is delivered in phases; the plan and design live in
 - [x] LLM-based structured extraction (Phase 2): `POST /api/v1/llm/parse-resume`, grounding checks
 - [x] Regex fallback when the LLM is disabled or fails
 - [x] Versioned extraction storage (`resume_extractions`) with reuse and forced reprocessing
+- [x] Embeddings and pgvector (Phase 3): chunking, `embedding_chunks`, versioned embedding storage and caching, cosine search with metadata filters
 
 **Planned (not implemented)**
 
-- [ ] **Phase 3** — Embeddings and pgvector
 - [ ] **Phase 4** — RAG retrieval
 - [ ] **Phase 5** — Semantic candidate matching
 - [ ] **Phase 6** — Frontend AI features and recruitment chatbot

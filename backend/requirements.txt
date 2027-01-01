@@ -19,6 +19,13 @@ slowapi==0.1.9
 # suite's ASGI client.
 httpx==0.28.1
 
+# pgvector: SQLAlchemy `vector` column type and asyncpg encoding for the
+# embedding_chunks table (Phase 3). It needs the `vector` extension in
+# PostgreSQL (the migration creates it) - use a pgvector-enabled image such as
+# pgvector/pgvector:pg16. numpy is only an optional extra of this package, but
+# is already pinned below (1.26.4); verified to import and encode vectors with it.
+pgvector==0.5.1
+
 # Serving the resume classifier exported by backend/ml. Versions are pinned to
 # the ones the artifacts were trained with (see metadata.json): a pickled
 # estimator is not guaranteed to load across scikit-learn versions, and

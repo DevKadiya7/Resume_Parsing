@@ -178,7 +178,7 @@ SQLite tests keep using `create_all`, with the vector column degrading to `Large
 |---|---|---|
 | **1** | Config, LLM provider abstraction, exceptions, prompt templates, retries/timeouts, mockable | Unit tests with `MockTransport` (done) |
 | **2** | LLM extraction schema + `ExtractionService` + `/llm/parse-resume`, regex fallback, `resume_extractions` table | Mocked-LLM API tests (done) |
-| 3 | pgvector migration, `embedding_chunks`, `EmbeddingService`, caching | SQLite tests + a PostgreSQL integration test |
+| **3** | pgvector migration, `embedding_chunks`, chunking, `EmbeddingService`, caching, cosine search (done) | SQLite tests + PostgreSQL/pgvector integration tests |
 | 4 | Chunking, retrieval, RAG service, `/semantic-search` | Mocked embeddings |
 | 5 | Job analysis + semantic ranking with Python-computed weighted scores, explanations | Deterministic score tests |
 | 6 | Chat endpoint + sessions | Grounding / injection tests |
@@ -235,3 +235,99 @@ flowchart TD
   Across processes a duplicate version is possible (harmless: the `(resume_id, version)` unique constraint plus retry keeps
   version numbers consistent).
 - **Rate limit**: `RATE_LIMIT_LLM` (default `10/minute`).
+
+## 12. Phase 3 — implemented (embeddings + pgvector)
+
+Retrieval **infrastructure only**: resumes are chunked, embedded and stored, and chunks can be searched by
+cosine similarity. There is no answer generation, no RAG prompt assembly and no chat — those are Phases 4 and 6.
+
+```mermaid
+flowchart TD
+    A["resume_id"] --> B["cleaned text (cached on resumes.extracted_text)"]
+    B --> C["section split: summary / skills / education / experience / projects / certifications / other"]
+    C --> D["personal_info block dropped, emails / phones / URLs redacted"]
+    D --> E["sentence-safe chunks with overlap, duplicates dropped"]
+    E --> F{"same text + model + dimension + chunking version already stored?"}
+    F -- "yes and not force" --> R["return stored (reused=true), no provider call"]
+    F -- no --> G["reuse stored vectors for unchanged chunk text (any resume)"]
+    G --> H["embed only the remaining chunks, in batches"]
+    H --> I["validate count, dimension, finite values"]
+    I --> J["one transaction: delete old chunks, insert new"]
+    J --> K["ready for retrieval"]
+    H -- "timeout / provider error / bad vector" --> Z["error response, existing rows untouched"]
+```
+
+**Components** (`backend/app/`)
+
+| File | Role |
+|---|---|
+| `services/chunking_service.py` | Section detection, contact-detail redaction, sentence-safe packing with overlap, de-duplication, content hashes. Pure, deterministic, no I/O. |
+| `services/llm/embedding_provider.py` | `EmbeddingProvider` interface and `LLMEmbeddingProvider`: wraps `LLMService` (so it inherits timeouts, retry with backoff, disabled/not-configured handling), batches, and validates every vector. |
+| `services/llm/embedding_cache_service.py` | Persistent cache lookup (stored vectors by content hash + model + dimension) and an in-process LRU for job descriptions and search queries. |
+| `services/llm/embedding_service.py` | Orchestration: generate, status, embed a query, search. Per-resume in-process lock. |
+| `repositories/embedding_chunk_repository.py` | The only SQL for `embedding_chunks`: atomic replace, cache lookup, summary, cosine search. |
+| `models/embedding_chunk.py`, `db/vector_type.py` | The table and a `vector(1536)` column type (pgvector on PostgreSQL, JSON text on SQLite). |
+| `api/v1/embeddings.py`, `schemas/embedding.py` | The four endpoints. |
+| `alembic/versions/202610010001_add_embedding_chunks.py` | Enables the `vector` extension, creates the table and the HNSW index. |
+
+**Endpoints** (rate-limited by `RATE_LIMIT_EMBEDDINGS`, default `20/minute`; status is not limited)
+
+| Method and path | Purpose |
+|---|---|
+| `POST /api/v1/embeddings/resumes/{resume_id}/generate` | Generate or reuse chunk embeddings. Body optional: `{"force": false}`. |
+| `POST /api/v1/embeddings/jobs/generate` | Embed a job description (`description`, `include_vector`). Not stored; cached in-process. |
+| `GET /api/v1/embeddings/resumes/{resume_id}/status` | `not_generated`, `ready` or `stale` (+ `stale_reasons`). Works with the LLM disabled. |
+| `POST /api/v1/embeddings/search` | `query`, `top_k` (1-50), optional `resume_ids`, `sections`, `min_score`. Returns chunks with cosine scores. |
+
+**Design decisions**
+
+- **Separate from TF-IDF.** Embeddings live only in `embedding_chunks.embedding`. `resumes.resume_vector` (TF-IDF bytes for
+  classification and matching) is never read or written by this code; both systems remain independent.
+- **Privacy.** The block before the first heading (name, contact lines) is never embedded; for resumes with no headings
+  the leading name/contact lines are dropped. Inside embedded sections, emails, phone numbers and URLs become
+  `[email]`, `[phone]`, `[link]`. Chunk text is stored exactly as sent. Job descriptions and queries are redacted the same way.
+  This is pattern-based: a name written inside an experience paragraph is not detected.
+- **Versioning and staleness.** Every row records `embedding_model`, `embedding_dimension`, `content_hash` (of the chunk text),
+  `source_hash` (of the resume text) and `chunking_version` (`chunking-v1:<size>:<overlap>`). Changing the model, the dimension,
+  the chunk size/overlap or the algorithm makes stored rows stale and the next `generate` replaces them. A resume's chunks are
+  always replaced as one set, so they never mix models.
+- **Caching.** Key = `(sha256(chunk text), model, dimension)`. Identical text in another resume, or after a re-upload,
+  costs no provider call. `force` bypasses the cache.
+- **Failure safety.** All vectors are produced and validated before anything is written; the write is one transaction
+  (delete + insert). A provider timeout/error, a wrong dimension or a database error leaves existing embeddings unchanged.
+  Resume rows, PDFs, cached text, TF-IDF vectors and `resume_extractions` are never modified.
+- **Search.** On PostgreSQL: `embedding <=> :query` (cosine distance) ordered ascending, using the HNSW index
+  (`vector_cosine_ops`); score = `1 - distance`. Metadata filters (resume ids, sections, minimum score) are SQL conditions.
+  Only vectors of the current model and dimension are compared. On SQLite (tests only) the same similarity is computed in Python.
+- **No fallback.** Unlike extraction there is no non-LLM substitute for an embedding: with `LLM_ENABLED=false` the generating and
+  searching endpoints return 503, and nothing is stored.
+
+**Configuration** (all optional; defaults shown)
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `OPENAI_EMBEDDING_MODEL` | `text-embedding-3-small` | Embedding model, recorded with each vector |
+| `EMBEDDING_DIMENSIONS` | `1536` | Required vector length; **must equal the column size** (`vector(1536)`) |
+| `EMBEDDING_BATCH_SIZE` | `64` | Chunks per provider request |
+| `CHUNK_SIZE_CHARS` / `CHUNK_OVERLAP_CHARS` | `800` / `100` | Chunk size and overlap (overlap < half the size) |
+| `EMBEDDING_MAX_CHUNKS_PER_RESUME` | `200` | Larger resumes are rejected (422), not silently truncated |
+| `EMBEDDING_QUERY_CACHE_SIZE` | `256` | In-process LRU entries for job descriptions and queries |
+| `RATE_LIMIT_EMBEDDINGS` | `20/minute` | Rate limit for generate/search |
+
+**Known limitations**
+
+- The dimension is fixed in the schema. A model with another size needs a new migration (and re-embedding); the service
+  refuses to store mismatched vectors (503) rather than guessing.
+- The HNSW index is approximate and filters are applied after the index scan, so a very selective filter combined with a
+  small `top_k` can return fewer rows than exist. Exact (sequential) scans are used by the planner for small tables.
+- The in-process lock and LRU are per process. Two processes regenerating one resume at once: one gets 409 and retries.
+- **Development database image.** `backend/docker-compose.yml` now builds `db` from `backend/docker/postgres/Dockerfile`:
+  `postgres:16-alpine` plus pgvector 1.0.0 compiled on the same Alpine base. The official Debian-based
+  `pgvector/pgvector:pg16` image was deliberately *not* used: an existing volume created by the Alpine image has text
+  indexes ordered by musl, and Debian's glibc orders them differently (`amcheck` reported "item order invariant violated for
+  index skills_name_key" on a copy of the real dev volume), so it would need a REINDEX or dump/restore. Building on Alpine
+  keeps existing volumes valid. The first `docker compose up --build` compiles pgvector (about 7 minutes); the named volume
+  `postgres_data` is reused as is, and `alembic upgrade head` then runs the pgvector migration. The isolated test database is
+  `backend/docker-compose.pgvector-test.yml` (Debian image, fresh volume, so no such issue).
+- No authentication yet (Phase 7): any caller can search any resume's chunks, which contain resume text.
+- Embedding quality, and retrieval relevance on real resumes, have not been evaluated against the live API.

@@ -57,3 +57,31 @@ class LLMInvalidResponseError(LLMError):
     """
 
     status_code = status.HTTP_502_BAD_GATEWAY
+
+
+class EmbeddingError(LLMError):
+    """The embeddings API answered with vectors the application cannot trust."""
+
+    status_code = status.HTTP_502_BAD_GATEWAY
+
+
+class EmbeddingDimensionError(EmbeddingError):
+    """A vector's length differs from the configured `EMBEDDING_DIMENSIONS`."""
+
+
+class NoEmbeddableContentError(AppException):
+    """The resume has no text that can be embedded, or far too much of it."""
+
+    status_code = status.HTTP_422_UNPROCESSABLE_ENTITY
+
+
+class EmbeddingConflictError(AppException):
+    """Another request replaced this resume's embeddings at the same moment."""
+
+    status_code = status.HTTP_409_CONFLICT
+
+
+class EmbeddingConfigurationError(AppException):
+    """Embedding settings contradict the database schema (a deployment problem)."""
+
+    status_code = status.HTTP_503_SERVICE_UNAVAILABLE

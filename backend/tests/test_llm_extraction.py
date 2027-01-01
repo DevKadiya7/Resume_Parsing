@@ -850,7 +850,14 @@ def test_migration_upgrade_downgrade_cycle_on_sqlite(tmp_path: Path) -> None:
     } <= columns  # fmt: skip
     assert "ix_resume_extractions_resume_hash" in indexes
 
+    # The embedding_chunks migration (Phase 3) sits on top of this one: one step
+    # back removes only it, and resume_extractions survives.
+    assert "embedding_chunks" in tables()
     alembic("downgrade", "-1")
+    assert "embedding_chunks" not in tables() and "resume_extractions" in tables()
+
+    # Step back to the revision before resume_extractions.
+    alembic("downgrade", "202609100001")
     after_downgrade = tables()
     assert "resume_extractions" not in after_downgrade
     assert {"resumes", "personal_info", "skills"} <= after_downgrade  # nothing else touched

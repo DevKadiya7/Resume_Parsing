@@ -1,0 +1,39 @@
+# Isolated PostgreSQL + pgvector database for integration tests ONLY.
+#
+# Completely separate from the development stack in docker-compose.yml:
+#   - its own Compose project name (so its network/volume names cannot collide),
+#   - its own named volume (`pgvector_test_data`),
+#   - its own host port (5433, bound to localhost only; dev Postgres uses 5432),
+#   - its own container name.
+# Nothing here touches the development `db` service or its `postgres_data` volume.
+#
+# The credentials below are throwaway test values for a database that holds no
+# real data and is only reachable from this machine. Do not reuse them anywhere.
+#
+#   docker compose -f docker-compose.pgvector-test.yml up -d --wait
+#   docker compose -f docker-compose.pgvector-test.yml down        # keeps the volume
+#   docker compose -f docker-compose.pgvector-test.yml down -v     # also deletes the TEST volume
+
+name: resume-pgvector-test
+
+services:
+  pgvector-test:
+    image: pgvector/pgvector:pg16
+    container_name: resume_pgvector_test
+    restart: "no"
+    environment:
+      POSTGRES_USER: resume_test
+      POSTGRES_PASSWORD: resume_test_password
+      POSTGRES_DB: resume_test
+    ports:
+      - "127.0.0.1:5433:5432"
+    volumes:
+      - pgvector_test_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U resume_test -d resume_test"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+volumes:
+  pgvector_test_data:

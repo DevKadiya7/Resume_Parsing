@@ -47,6 +47,8 @@ class Settings(BaseSettings):
     RATE_LIMIT_PARSE: str = "20/minute"
     # LLM calls cost money per request, so they get their own, tighter limit.
     RATE_LIMIT_LLM: str = "10/minute"
+    # Embedding generation/search call the (paid) embeddings API.
+    RATE_LIMIT_EMBEDDINGS: str = "20/minute"
 
     LOG_FORMAT: str = "text"  # "text" (human-readable console) or "json" (structured)
 
@@ -76,6 +78,21 @@ class Settings(BaseSettings):
     LLM_RETRY_BASE_DELAY_SECONDS: float = Field(default=0.5, ge=0)
     # Hard cap on untrusted text placed in one prompt (cost + injection surface).
     LLM_MAX_INPUT_CHARS: int = Field(default=24000, ge=1000)
+
+    # --- Embeddings / chunking (Phase 3) ------------------------------------
+    # Every stored and returned vector is validated against this. The pgvector
+    # column is `vector(1536)` (see the embedding_chunks migration), so
+    # changing it to anything else needs a new migration - the default matches
+    # text-embedding-3-small.
+    EMBEDDING_DIMENSIONS: int = Field(default=1536, ge=8, le=2000)
+    # Chunks sent to the provider per request; the provider adds its own cap.
+    EMBEDDING_BATCH_SIZE: int = Field(default=64, ge=1, le=256)
+    CHUNK_SIZE_CHARS: int = Field(default=800, ge=200, le=4000)
+    CHUNK_OVERLAP_CHARS: int = Field(default=100, ge=0, le=1000)
+    # A resume producing more chunks than this is rejected, not silently cut.
+    EMBEDDING_MAX_CHUNKS_PER_RESUME: int = Field(default=200, ge=1, le=2000)
+    # In-process cache of embedded job descriptions / search queries.
+    EMBEDDING_QUERY_CACHE_SIZE: int = Field(default=256, ge=0)
 
     @staticmethod
     def _split_comma_separated(value: str) -> list[str]:

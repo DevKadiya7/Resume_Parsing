@@ -12,9 +12,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings, get_settings
 from app.db.database import get_db
+from app.repositories.embedding_chunk_repository import EmbeddingChunkRepository
 from app.repositories.parsed_resume_repository import ParsedResumeRepository
 from app.repositories.resume_extraction_repository import ResumeExtractionRepository
 from app.repositories.resume_repository import ResumeRepository
+from app.services.chunking_service import ChunkingConfig, ChunkingService
+from app.services.llm.embedding_cache_service import EmbeddingCacheService, QueryEmbeddingCache
+from app.services.llm.embedding_provider import LLMEmbeddingProvider
+from app.services.llm.embedding_service import EmbeddingService
 from app.services.llm.extraction_service import ExtractionService
 from app.services.llm.llm_service import LLMService, build_llm_service
 from app.services.ml_model_service import MLModelService
@@ -190,4 +195,61 @@ def get_extraction_service(
         parsed_resume_repository=parsed_resume_repository,
         parser_service=parser_service,
         llm_service=llm_service,
+    )
+
+
+# --- Embeddings (Phase 3) ---------------------------------------------------
+
+# Process-wide so repeated job descriptions / queries are not re-embedded by
+# every request-scoped service instance.
+_query_embedding_cache: QueryEmbeddingCache | None = None
+_query_embedding_cache_lock = threading.Lock()
+
+
+def get_query_embedding_cache(
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> QueryEmbeddingCache:
+    global _query_embedding_cache
+    if _query_embedding_cache is None:
+        with _query_embedding_cache_lock:
+            if _query_embedding_cache is None:
+                _query_embedding_cache = QueryEmbeddingCache(settings.EMBEDDING_QUERY_CACHE_SIZE)
+    return _query_embedding_cache
+
+
+def reset_query_embedding_cache() -> None:
+    """Drop the transient embedding cache. Test-support only."""
+    global _query_embedding_cache
+    with _query_embedding_cache_lock:
+        _query_embedding_cache = None
+
+
+def get_embedding_chunk_repository(
+    db: Annotated[AsyncSession, Depends(get_db)],
+) -> EmbeddingChunkRepository:
+    return EmbeddingChunkRepository(db)
+
+
+def get_embedding_service(
+    resume_repository: Annotated[ResumeRepository, Depends(get_resume_repository)],
+    chunk_repository: Annotated[EmbeddingChunkRepository, Depends(get_embedding_chunk_repository)],
+    llm_service: Annotated[LLMService, Depends(get_llm_service)],
+    query_cache: Annotated[QueryEmbeddingCache, Depends(get_query_embedding_cache)],
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> EmbeddingService:
+    return EmbeddingService(
+        resume_repository=resume_repository,
+        chunk_repository=chunk_repository,
+        provider=LLMEmbeddingProvider(
+            llm_service,
+            dimensions=settings.EMBEDDING_DIMENSIONS,
+            batch_size=settings.EMBEDDING_BATCH_SIZE,
+        ),
+        chunker=ChunkingService(
+            ChunkingConfig(
+                chunk_size=settings.CHUNK_SIZE_CHARS, overlap=settings.CHUNK_OVERLAP_CHARS
+            )
+        ),
+        cache=EmbeddingCacheService(chunk_repository, query_cache),
+        max_chunks_per_resume=settings.EMBEDDING_MAX_CHUNKS_PER_RESUME,
     )

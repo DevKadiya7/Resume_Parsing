@@ -19,6 +19,7 @@ from collections.abc import AsyncGenerator
 os.environ.setdefault("RATE_LIMIT_UPLOAD", "100000/minute")
 os.environ.setdefault("RATE_LIMIT_PARSE", "100000/minute")
 os.environ.setdefault("RATE_LIMIT_LLM", "100000/minute")
+os.environ.setdefault("RATE_LIMIT_EMBEDDINGS", "100000/minute")
 
 import tempfile  # noqa: E402
 
@@ -31,7 +32,7 @@ from sqlalchemy.ext.asyncio import (  # noqa: E402
     create_async_engine,
 )
 
-from app.api.deps import reset_llm_service  # noqa: E402
+from app.api.deps import reset_llm_service, reset_query_embedding_cache  # noqa: E402
 from app.core.config import Settings, get_settings  # noqa: E402
 from app.db.database import Base, get_db  # noqa: E402
 from app.main import app  # noqa: E402
@@ -105,5 +106,6 @@ async def client(tmp_path) -> AsyncGenerator[AsyncClient, None]:
 
     app.dependency_overrides.clear()
     reset_llm_service()
+    reset_query_embedding_cache()
     async with test_engine.begin() as conn:
         await conn.run_sync(Base.metadata.drop_all)

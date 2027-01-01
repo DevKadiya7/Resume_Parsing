@@ -1,6 +1,10 @@
 services:
   db:
-    image: postgres:16-alpine
+    # postgres:16-alpine + pgvector, built from docker/postgres/Dockerfile. Same Alpine
+    # base as before, so an existing postgres_data volume keeps working unchanged
+    # (the Debian-based pgvector/pgvector image would reorder text indexes).
+    build: ./docker/postgres
+    image: resume-postgres-pgvector:16-alpine
     restart: unless-stopped
     environment:
       POSTGRES_USER: resume_user
