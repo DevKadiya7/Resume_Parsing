@@ -20,6 +20,7 @@ os.environ.setdefault("RATE_LIMIT_UPLOAD", "100000/minute")
 os.environ.setdefault("RATE_LIMIT_PARSE", "100000/minute")
 os.environ.setdefault("RATE_LIMIT_LLM", "100000/minute")
 os.environ.setdefault("RATE_LIMIT_EMBEDDINGS", "100000/minute")
+os.environ.setdefault("RATE_LIMIT_RAG", "100000/minute")
 
 import tempfile  # noqa: E402
 

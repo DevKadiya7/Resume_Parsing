@@ -49,6 +49,8 @@ class Settings(BaseSettings):
     RATE_LIMIT_LLM: str = "10/minute"
     # Embedding generation/search call the (paid) embeddings API.
     RATE_LIMIT_EMBEDDINGS: str = "20/minute"
+    # RAG answers cost an embedding plus a chat completion per request.
+    RATE_LIMIT_RAG: str = "10/minute"
 
     LOG_FORMAT: str = "text"  # "text" (human-readable console) or "json" (structured)
 
@@ -93,6 +95,23 @@ class Settings(BaseSettings):
     EMBEDDING_MAX_CHUNKS_PER_RESUME: int = Field(default=200, ge=1, le=2000)
     # In-process cache of embedded job descriptions / search queries.
     EMBEDDING_QUERY_CACHE_SIZE: int = Field(default=256, ge=0)
+
+    # --- RAG (Phase 4) -------------------------------------------------------
+    RAG_TOP_K: int = Field(default=6, ge=1, le=20)
+    # Minimum cosine similarity for a chunk to be used as context. 0.25 is a
+    # starting point for text-embedding-3-small, NOT a calibrated value: tune it
+    # on real questions. Raising it makes answers stricter.
+    RAG_MIN_SCORE: float = Field(default=0.25, ge=-1.0, le=1.0)
+    # Budget for the retrieved text placed in one prompt, in CHARACTERS (no
+    # tokenizer dependency; roughly 4 characters per token for English).
+    RAG_MAX_CONTEXT_CHARS: int = Field(default=6000, ge=500, le=24000)
+    RAG_MAX_QUESTION_CHARS: int = Field(default=1000, ge=20, le=8000)
+    RAG_MAX_RESUME_IDS: int = Field(default=50, ge=1, le=500)
+    RAG_MAX_ANSWER_CHARS: int = Field(default=4000, ge=200, le=20000)
+    # There is no authentication yet (Phase 7), so a question with no
+    # `resume_ids` would search EVERY stored resume. That is refused unless this
+    # is explicitly enabled. `resume_ids` filtering is scoping, NOT authorization.
+    RAG_ALLOW_UNSCOPED_QUERIES: bool = False
 
     @staticmethod
     def _split_comma_separated(value: str) -> list[str]:

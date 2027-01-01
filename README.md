@@ -27,11 +27,13 @@ fails, the original regex/spaCy parser produces the result instead — so the
 application works fully with no API key.
 
 > **Scope of the LLM work so far.** Implemented: the provider layer,
-> structured resume extraction, and resume embeddings with PostgreSQL
-> pgvector (chunking, versioned storage, caching, cosine-similarity search —
-> retrieval infrastructure only). **Not implemented yet:** RAG answer
-> generation, semantic candidate matching, a recruitment chatbot, any frontend
-> UI for the LLM features, and authentication. See the [Roadmap](#roadmap).
+> structured resume extraction, resume embeddings with PostgreSQL pgvector
+> (chunking, versioned storage, caching, cosine-similarity search), and RAG
+> question answering over resume chunks with source references.
+> **Not implemented yet:** semantic candidate matching, a recruitment chatbot
+> (no conversation memory), any frontend UI for the LLM features, and
+> authentication — **until then every endpoint is single-tenant and
+> `resume_ids` is a filter, not authorization**. See the [Roadmap](#roadmap).
 
 This is the **single README for `backend/`, `backend/ml/`, and `frontend/`**;
 none of those subdirectories has its own. The design of the LLM/RAG upgrade
@@ -66,12 +68,13 @@ Everything listed here is implemented and covered by automated tests.
 - **Versioned extraction storage** — every run is a new row in `resume_extractions` with its method, model, prompt version, status and timestamp; identical work is reused, not repeated.
 - **Resume embeddings with pgvector** — resumes are split into sections and chunks (contact details removed first), embedded, and stored in `embedding_chunks` (`vector(1536)`, HNSW cosine index); unchanged text is never re-embedded. Requires `LLM_ENABLED=true` and a pgvector-enabled PostgreSQL.
 - **Cosine-similarity chunk search** — `POST /api/v1/embeddings/search` with resume/section filters. Retrieval only: no answer generation yet.
+- **RAG question answering** — `POST /api/v1/rag/ask` retrieves the most relevant resume chunks, asks the LLM to answer from them only, and returns the answer with source references (resume, chunk, section, score); answers that do not cite what was sent are rejected. `POST /api/v1/rag/retrieve` returns just the context.
 - **XGBoost resume classification** — 34 classes, top-K predictions with confidence (existing).
 - **TF-IDF candidate matching** — rank all resumes against a job description (existing).
 - **FastAPI REST APIs** — list/search/filter/statistics/download/delete, rate limiting, security headers, request IDs.
 - **PostgreSQL and SQLAlchemy** — async SQLAlchemy 2.0, Alembic migrations.
 - **Docker support** — multi-stage backend image, Docker Compose with Postgres.
-- **Automated testing** — 381 backend tests (357 on SQLite + 24 on real PostgreSQL/pgvector) and 54 frontend tests (see [Testing](#testing)).
+- **Automated testing** — 460 backend tests (423 on SQLite + 37 on real PostgreSQL/pgvector) and 54 frontend tests (see [Testing](#testing)).
 
 ## Technology Stack
 
@@ -363,7 +366,7 @@ backend/
 │       ├── serving_features.py           # Canonical clean_resume() training used
 │       └── serving_contract.json         # Golden samples asserting API/training agreement
 ├── uploads/                              # PDF storage, partitioned uploads/<year>/<month>/
-├── tests/                                # 381 tests: 357 on temp-file SQLite (no Docker, no paid API calls) + 24 PostgreSQL/pgvector integration tests (skipped without the test container)
+├── tests/                                # 460 tests: 423 on temp-file SQLite (no Docker, no paid API calls) + 37 PostgreSQL/pgvector integration tests (skipped without the test container)
 ├── alembic/                               # Migrations (async env.py)
 ├── Dockerfile                             # multi-stage, non-root, HEALTHCHECK
 ├── docker-compose.yml
@@ -453,6 +456,8 @@ Then the frontend, in a second terminal: `cd frontend && cp .env.example .env &&
 | `RATE_LIMIT_LLM` | slowapi rate-limit string for `POST /llm/parse-resume` (LLM calls cost money, so it is tighter) | `10/minute` |
 | `RATE_LIMIT_EMBEDDINGS` | slowapi rate-limit string for the embedding generate/search endpoints | `20/minute` |
 | `EMBEDDING_DIMENSIONS`, `EMBEDDING_BATCH_SIZE`, `CHUNK_SIZE_CHARS`, `CHUNK_OVERLAP_CHARS`, `EMBEDDING_MAX_CHUNKS_PER_RESUME`, `EMBEDDING_QUERY_CACHE_SIZE` | Embedding and chunking settings — see [Embeddings API](#embeddings-api-phase-3) | `1536`, `64`, `800`, `100`, `200`, `256` |
+| `RATE_LIMIT_RAG` | slowapi rate-limit string for `/rag/retrieve` and `/rag/ask` | `10/minute` |
+| `RAG_TOP_K`, `RAG_MIN_SCORE`, `RAG_MAX_CONTEXT_CHARS`, `RAG_MAX_QUESTION_CHARS`, `RAG_MAX_RESUME_IDS`, `RAG_MAX_ANSWER_CHARS`, `RAG_ALLOW_UNSCOPED_QUERIES` | RAG settings — see [RAG API](#rag-api-phase-4) | `6`, `0.25`, `6000`, `1000`, `50`, `4000`, `false` |
 | `LLM_*`, `OPENAI_*` | LLM integration — see [LLM Configuration](#llm-configuration) | LLM **off** |
 
 Three files are provided in `backend/`:
@@ -561,14 +566,14 @@ pip install -r requirements.txt
 pytest -v
 ```
 
-**381 tests: 357 need no Docker/Postgres and make no paid API calls; 24 (`test_embeddings_postgres.py`) need the pgvector test container and are reported as *skipped* — never passed — when it is not running:**
+**460 tests: 423 need no Docker/Postgres and make no paid API calls; 37 (`test_embeddings_postgres.py`, `test_rag_postgres.py`) need the pgvector test container and are reported as *skipped* — never passed — when it is not running:**
 
 ```bash
 docker compose -f docker-compose.pgvector-test.yml up -d --wait   # PostgreSQL 16 + pgvector on 127.0.0.1:5433, own volume
 pytest -v -rs                                                      # PGVECTOR_TEST_URL overrides the server
 ```
 
-The PostgreSQL tests create and drop their own throwaway database on that server. The 357 others use an in-memory-per-process,
+The PostgreSQL tests create and drop their own throwaway database on that server. The 423 others use an in-memory-per-process,
 file-based SQLite database (not `:memory:` + a single shared connection,
 which can't run overlapping transactions — see the comment in
 `backend/tests/conftest.py`) and a `tmp_path` upload directory, wired in via
@@ -589,6 +594,8 @@ against the real constraint, not silently skipped.
 | `test_chunking.py` | Embedding chunker: sections, overlap, sentence safety, size limit, contact-detail removal, empty/malformed text, duplicate chunks, determinism |
 | `test_embeddings.py` | Embedding provider validation/batching/failures, generation, reuse, cache, model change, failure safety, status, job embedding, search ranking and filters, API validation (fake provider, SQLite) |
 | `test_embeddings_postgres.py` | **Real PostgreSQL + pgvector** (needs the test container, otherwise *skipped*): migration upgrade/downgrade, `vector(1536)` storage, wrong-dimension rejection, cosine ordering and scores, metadata filters, HNSW index use, rollback, cascade, end-to-end API |
+| `test_rag.py` | RAG (SQLite, mocked model): prompt building, thresholds, top-k, resume/section filters, context budget, scope refusal, source-reference correctness, `no_context`/`insufficient_context`, malformed or ungrounded output, provider/timeout errors, prompt-injection attempts, log hygiene |
+| `test_rag_postgres.py` | **Real PostgreSQL + pgvector** (skipped without the test container): exact scores and ordering, SQL-side threshold/top-k/filters, cited chunks exist in the database, injection and failure cases, end-to-end upload → embed → ask |
 | `test_extraction_quality.py` | Regression tests for real-world extraction quality problems |
 | `test_classification.py` | Model loading (lazy, cached, thread-safe-concurrent), prediction correctness/sorting, `top_k` validation, missing/corrupted/version-mismatched artifacts (503), the `/classify` endpoint end to end (200/404/422/503), no internal detail leaked in error bodies |
 | `test_matching.py` | A more-relevant resume ranks above a less-relevant one (real content, not just "does it 200"), scores sorted/distinct/real, `top_n`, empty corpus, `job_description` length validation (422), an unscorable resume is skipped — never returned with a fake 0 score |
@@ -814,6 +821,42 @@ service is currently unavailable."}` — deliberately generic: it never
 reveals the artifacts' filesystem path or which specific file failed to
 load (that detail is server-side logs only).
 </details>
+
+### RAG API (Phase 4)
+
+Answers a question from stored resume chunks (Phase 3 embeddings) and says which chunks it used. Design and
+limitations: [docs/LLM_RAG_ARCHITECTURE.md](docs/LLM_RAG_ARCHITECTURE.md#13-phase-4--implemented-rag-retrieval-and-grounded-answers).
+Requires `LLM_ENABLED=true`, an API key, and resumes embedded via `/embeddings/resumes/{id}/generate`; otherwise `503`.
+
+```bash
+curl -X POST http://localhost:8000/api/v1/rag/ask -H "Content-Type: application/json" -d '{
+  "question": "Who has FastAPI experience?",
+  "resume_ids": ["3fa85f64-5717-4562-b3fc-2c963f66afa6"],
+  "top_k": 6, "min_score": 0.25 }'
+```
+```json
+{
+  "status": "answered",
+  "answer": "The candidate has built backend services with Python and FastAPI.",
+  "sources": [
+    { "source_id": 1, "resume_id": "3fa85f64-5717-4562-b3fc-2c963f66afa6",
+      "chunk_id": "b1a7c2de-9f3e-4d55-8a11-0c6e2f4d7a90", "chunk_index": 1,
+      "section": "skills", "score": 0.8123 }
+  ],
+  "retrieved_count": 3, "context_chars": 1840, "context_truncated": false,
+  "resume_ids_without_embeddings": [],
+  "embedding_model": "text-embedding-3-small", "chat_model": "gpt-4o-mini",
+  "prompt_version": "rag-answer-v1"
+}
+```
+*(Illustrative shape; the tests use a scripted fake model, not live output.)*
+
+- `status`: `answered`; `insufficient_context` (chunks found, none answers it — no answer, no sources); `no_context` (nothing above `min_score` — the chat model is **not** called).
+- `POST /api/v1/rag/retrieve` takes the same body and returns the numbered context chunks (with text and scores) without calling the chat model.
+- **Security limitation:** there is no authentication yet. `resume_ids` only narrows the search — **it is not authorization**; anyone can name any resume id. Questions without `resume_ids` are rejected (`422`) unless `RAG_ALLOW_UNSCOPED_QUERIES=true` (default `false`). Do not treat this service as multi-tenant before Phase 7.
+- Answers are validated: malformed output, no citation, or a citation to a chunk that was not sent → `502`, nothing returned. This proves the answer points at provided chunks, not that it is faithful to them. `min_score=0.25` is an uncalibrated starting point.
+- Contact details are never embedded, so they cannot appear in context or answers. Resume text in the context is treated as untrusted data (delimited, defused, schema-validated).
+- The context budget (`RAG_MAX_CONTEXT_CHARS`) is in characters, not tokens.
 
 ### Embeddings API (Phase 3)
 
@@ -1763,11 +1806,11 @@ The LLM/RAG upgrade is delivered in phases; the plan and design live in
 - [x] LLM-based structured extraction (Phase 2): `POST /api/v1/llm/parse-resume`, grounding checks
 - [x] Regex fallback when the LLM is disabled or fails
 - [x] Versioned extraction storage (`resume_extractions`) with reuse and forced reprocessing
+- [x] RAG (Phase 4): `/rag/retrieve` and `/rag/ask` — thresholded, filtered retrieval, context budget, grounded answers with validated source references
 - [x] Embeddings and pgvector (Phase 3): chunking, `embedding_chunks`, versioned embedding storage and caching, cosine search with metadata filters
 
 **Planned (not implemented)**
 
-- [ ] **Phase 4** — RAG retrieval
 - [ ] **Phase 5** — Semantic candidate matching
 - [ ] **Phase 6** — Frontend AI features and recruitment chatbot
 - [ ] **Phase 7** — Authentication and multi-tenant authorization (behind an `AUTH_ENABLED` flag; today every endpoint is open)

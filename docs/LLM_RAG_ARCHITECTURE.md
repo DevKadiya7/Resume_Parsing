@@ -179,7 +179,7 @@ SQLite tests keep using `create_all`, with the vector column degrading to `Large
 | **1** | Config, LLM provider abstraction, exceptions, prompt templates, retries/timeouts, mockable | Unit tests with `MockTransport` (done) |
 | **2** | LLM extraction schema + `ExtractionService` + `/llm/parse-resume`, regex fallback, `resume_extractions` table | Mocked-LLM API tests (done) |
 | **3** | pgvector migration, `embedding_chunks`, chunking, `EmbeddingService`, caching, cosine search (done) | SQLite tests + PostgreSQL/pgvector integration tests |
-| 4 | Chunking, retrieval, RAG service, `/semantic-search` | Mocked embeddings |
+| **4** | Retrieval, context assembly, grounded answers: `/rag/retrieve`, `/rag/ask` (done; chunking was Phase 3) | Mocked LLM + PostgreSQL/pgvector tests |
 | 5 | Job analysis + semantic ranking with Python-computed weighted scores, explanations | Deterministic score tests |
 | 6 | Chat endpoint + sessions | Grounding / injection tests |
 | 7 | Authentication + ownership + scoping of every retrieval | Cross-tenant tests |
@@ -331,3 +331,86 @@ flowchart TD
   `backend/docker-compose.pgvector-test.yml` (Debian image, fresh volume, so no such issue).
 - No authentication yet (Phase 7): any caller can search any resume's chunks, which contain resume text.
 - Embedding quality, and retrieval relevance on real resumes, have not been evaluated against the live API.
+
+## 13. Phase 4 — implemented (RAG: retrieval and grounded answers)
+
+Answers a recruiter's question from stored resume chunks, with references to the chunks used. It reuses Phase 3
+end to end (query embedding and its cache, pgvector cosine search, the same filters) and adds **no table and no migration**.
+
+```mermaid
+flowchart TD
+    Q["question + resume_ids + filters"] --> V{"resume_ids given, or RAG_ALLOW_UNSCOPED_QUERIES?"}
+    V -- no --> E422["422: resume_ids required"]
+    V -- yes --> EM["embed question (redacted, cached)"]
+    EM --> S["pgvector cosine search: top_k, min_score, resume + section filters, current model only"]
+    S --> C["context builder: rank order, whole chunks, character budget, numbered sources"]
+    C --> N{"any chunk?"}
+    N -- no --> NC["status no_context - chat model NOT called"]
+    N -- yes --> L["chat model, JSON: answerable, answer, used_sources"]
+    L --> VAL{"valid JSON, non-empty answer, every cited id was sent?"}
+    VAL -- no --> E502["502 - answer discarded"]
+    VAL -- "answerable=false" --> IC["status insufficient_context"]
+    VAL -- yes --> A["status answered + sources (resume, chunk, section, score)"]
+```
+
+**Endpoints** (`RATE_LIMIT_RAG`, default `10/minute`)
+
+| Endpoint | Purpose |
+|---|---|
+| `POST /api/v1/rag/retrieve` | Retrieval and context assembly only: the numbered chunks (with text and scores) that `ask` would send. No chat call. |
+| `POST /api/v1/rag/ask` | Retrieval, then a grounded answer with `sources` = exactly the cited chunks. |
+
+Request: `question` (required), `resume_ids`, `sections`, `top_k` (1-20), `min_score`, `max_context_chars`. Unset numbers use the
+server defaults below. Response fields common to both: `retrieved_count`, `context_chars`, `context_truncated`,
+`resume_ids_without_embeddings`, `embedding_model`. `ask` adds `status` (`answered` | `insufficient_context` | `no_context`),
+`answer`, `sources[]` (`source_id`, `resume_id`, `chunk_id`, `chunk_index`, `section`, `score`), `chat_model`, `prompt_version`.
+
+**Behaviour**
+
+- **Threshold and top-k** are applied in SQL (`distance <= 1 - min_score`, `LIMIT top_k`). Only vectors from the current embedding
+  model and dimension are compared.
+- **Context budget** (`RAG_MAX_CONTEXT_CHARS`, default 6000; a request may lower it but not raise it; also bounded by
+  `LLM_MAX_INPUT_CHARS`): chunks are added in rank order and never cut. A chunk that does not fit is skipped and a smaller, lower-ranked
+  one may still be used; `context_truncated` reports that something was left out. The budget is in **characters**, not tokens.
+- **Grounding.** The system prompt says to use only the numbered sources and to set `answerable=false` otherwise. The output must be
+  JSON of the expected shape, the answer non-empty and at most `RAG_MAX_ANSWER_CHARS`, with at least one citation, and every cited id must
+  be one that was sent. Anything else is a 502 and nothing from it is returned. `sources` lists only cited chunks. The citation check
+  proves an answer points at sent chunks; it does **not** prove the answer text is faithful to them.
+- **Irrelevant or empty.** Nothing above `min_score` gives `no_context` without calling the chat model (no cost); a model that says the
+  sources do not answer gives `insufficient_context` with no answer and no sources.
+- **Prompt injection.** Retrieved text is untrusted: it sits inside `<untrusted_document>` in numbered `<source>` blocks, delimiter look-alikes
+  (including `</source>` and a forged `<source id=...>`) are replaced by `[removed]` in sources and in the question, and the prompt says
+  source text is data. Delimiters cannot make injection impossible; what bounds harm is that the model has no tools, cannot change which
+  resumes are searched, and cannot cite a source that was not sent. Tests cover forged blocks, forged citations and an obeying model.
+- **Privacy.** Only embedded chunk text is ever used, and Phase 3 never embeds the name/contact block, so answers cannot include email or phone
+  numbers. Logs hold ids, counts, sizes and timings only - never the question, resume text or answer.
+- **Errors.** AI disabled/not configured 503, provider error 502, timeout 504, invalid request or missing scope 422.
+
+**Configuration** (defaults shown)
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `RAG_TOP_K` | `6` | Chunks retrieved (max 20 per request) |
+| `RAG_MIN_SCORE` | `0.25` | Minimum cosine similarity. **A starting value for `text-embedding-3-small`, not calibrated** - tune on real questions |
+| `RAG_MAX_CONTEXT_CHARS` | `6000` | Context budget in characters |
+| `RAG_MAX_QUESTION_CHARS` | `1000` | Longest accepted question |
+| `RAG_MAX_RESUME_IDS` | `50` | Most distinct resume ids per question |
+| `RAG_MAX_ANSWER_CHARS` | `4000` | Longest accepted answer |
+| `RAG_ALLOW_UNSCOPED_QUERIES` | `false` | Allow questions with no `resume_ids` (search every resume) |
+| `RATE_LIMIT_RAG` | `10/minute` | Rate limit for both endpoints |
+
+### Security limitation (read this before enabling anything)
+
+**There is no authentication or ownership yet (Phase 7). `resume_ids` is a search filter, not authorization**: any caller can name any
+resume id and read that resume's chunk text through `/rag/retrieve` or a summary of it through `/rag/ask`. This is a single-tenant
+design until Phase 7; it must not be described or deployed as multi-tenant. Mitigations that exist today, none of them access control:
+global (all-resume) questions are refused unless `RAG_ALLOW_UNSCOPED_QUERIES=true` (default `false`); at most `RAG_MAX_RESUME_IDS` ids per
+request; unknown ids are not a 404, and unknown and not-yet-embedded resumes are reported together so the endpoint does not confirm which
+ids exist (it still confirms which have embeddings); contact details are never in the context; rate limiting.
+
+**Known limitations**
+
+- Threshold, prompt wording and answer quality have not been evaluated against the live model; only mocked answers are tested.
+- Single turn only: no conversation memory (Phase 6). "Compare every candidate" questions are bounded by `top_k` and the budget.
+- Filtered HNSW search can return fewer rows than exist (Phase 3 limitation).
+- A model can still produce a cited but unfaithful answer; citations make it checkable, not correct.

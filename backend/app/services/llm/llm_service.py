@@ -312,6 +312,19 @@ class LLMService:
         raw = await self._provider.chat_json(system, user)
         return self.parse_structured(raw, schema)
 
+    async def complete_structured_messages(self, *, system: str, user: str, schema: type[T]) -> T:
+        """Like `complete_structured`, but the caller supplies the finished user message.
+
+        For prompts that mix trusted instructions with several untrusted pieces
+        (e.g. a question plus numbered retrieved sources): the caller is
+        responsible for delimiting untrusted text (see `prompt_templates`) and
+        for keeping `user` within its own size budget. Output handling is the
+        same: JSON only, validated against `schema`.
+        """
+        self._require_enabled()
+        raw = await self._provider.chat_json(system, user)
+        return self.parse_structured(raw, schema)
+
     @staticmethod
     def parse_structured(raw: str, schema: type[T]) -> T:
         try:

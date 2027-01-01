@@ -81,6 +81,12 @@ class EmbeddingConflictError(AppException):
     status_code = status.HTTP_409_CONFLICT
 
 
+class RagScopeRequiredError(AppException):
+    """A RAG question named no resumes while unscoped (all-resume) queries are disabled."""
+
+    status_code = status.HTTP_422_UNPROCESSABLE_ENTITY
+
+
 class EmbeddingConfigurationError(AppException):
     """Embedding settings contradict the database schema (a deployment problem)."""
 

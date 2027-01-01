@@ -36,6 +36,8 @@ Indexes and constraints
 - `ix_embedding_chunks_cache (content_hash, embedding_model, embedding_dimension)` - embedding reuse
 - `ix_embedding_chunks_embedding_hnsw` - `USING hnsw (embedding vector_cosine_ops)`, PostgreSQL only; serves `<=>`
 
+Phase 4 (RAG) adds no table or migration: it only reads this table (filtering by `resume_id`, `section`, `embedding_model`, `embedding_dimension`).
+
 Rows for a resume are replaced as a set in one transaction. They are derived data: deleting them loses nothing that cannot be regenerated.
 
 ## Migrations

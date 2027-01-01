@@ -88,6 +88,23 @@ class EmbeddingChunkRepository:
         )
         return list(result.scalars().all())
 
+    async def resume_ids_with_chunks(
+        self, resume_ids: list[uuid.UUID], *, model: str, dimension: int
+    ) -> set[uuid.UUID]:
+        """Which of `resume_ids` have stored chunks made with this model and dimension."""
+        if not resume_ids:
+            return set()
+        result = await self._db.execute(
+            select(EmbeddingChunk.resume_id)
+            .where(
+                EmbeddingChunk.resume_id.in_(resume_ids),
+                EmbeddingChunk.embedding_model == model,
+                EmbeddingChunk.embedding_dimension == dimension,
+            )
+            .distinct()
+        )
+        return {row[0] for row in result.all()}
+
     async def find_cached_vectors(
         self, content_hashes: list[str], *, model: str, dimension: int
     ) -> dict[str, list[float]]:

@@ -22,6 +22,7 @@ from app.services.llm.embedding_provider import LLMEmbeddingProvider
 from app.services.llm.embedding_service import EmbeddingService
 from app.services.llm.extraction_service import ExtractionService
 from app.services.llm.llm_service import LLMService, build_llm_service
+from app.services.llm.rag_service import RagService
 from app.services.ml_model_service import MLModelService
 from app.services.parser_service import ParserService
 from app.services.resume_classification_service import ResumeClassificationService
@@ -252,4 +253,24 @@ def get_embedding_service(
         ),
         cache=EmbeddingCacheService(chunk_repository, query_cache),
         max_chunks_per_resume=settings.EMBEDDING_MAX_CHUNKS_PER_RESUME,
+    )
+
+
+def get_rag_service(
+    embedding_service: Annotated[EmbeddingService, Depends(get_embedding_service)],
+    chunk_repository: Annotated[EmbeddingChunkRepository, Depends(get_embedding_chunk_repository)],
+    llm_service: Annotated[LLMService, Depends(get_llm_service)],
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> RagService:
+    return RagService(
+        embedding_service=embedding_service,
+        chunk_repository=chunk_repository,
+        llm_service=llm_service,
+        top_k=settings.RAG_TOP_K,
+        min_score=settings.RAG_MIN_SCORE,
+        max_context_chars=settings.RAG_MAX_CONTEXT_CHARS,
+        max_question_chars=settings.RAG_MAX_QUESTION_CHARS,
+        max_resume_ids=settings.RAG_MAX_RESUME_IDS,
+        max_answer_chars=settings.RAG_MAX_ANSWER_CHARS,
+        allow_unscoped=settings.RAG_ALLOW_UNSCOPED_QUERIES,
     )
